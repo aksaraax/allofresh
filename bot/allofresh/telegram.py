@@ -28,10 +28,14 @@ from .runner import Runner, normalize_phone
 LEVEL_ICON = {"info": "·", "warn": "!", "error": "✗", "success": "✓", "code": "→"}
 
 
+CATALOG_LIMIT = 30
+
+
 class Forms(StatesGroup):
     register_count = State()
     login_phone = State()
     code = State()
+    catalog_keyword = State()
 
 
 def menu() -> InlineKeyboardMarkup:
@@ -46,11 +50,12 @@ def menu() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="Saldo", callback_data="act:balance"),
             ],
             [
-                InlineKeyboardButton(text="Katalog", callback_data="act:catalog"),
+                InlineKeyboardButton(text="Terlaris", callback_data="act:catalog"),
+                InlineKeyboardButton(text="Cari produk", callback_data="act:search"),
                 InlineKeyboardButton(text="Metrics", callback_data="act:metrics"),
-                InlineKeyboardButton(text="Health", callback_data="act:health"),
             ],
             [
+                InlineKeyboardButton(text="Health", callback_data="act:health"),
                 InlineKeyboardButton(text="Pause", callback_data="act:pause"),
                 InlineKeyboardButton(text="Stop", callback_data="act:stop"),
                 InlineKeyboardButton(text="Ekspor", callback_data="act:export"),
@@ -125,6 +130,17 @@ class TelegramService:
             return await fn(event, *args, **kwargs)
 
         return wrapper
+
+    async def send_catalog(self, target: Message, keyword: str | None) -> None:
+        await target.answer("Mengambil katalog…")
+        try:
+            products, total = await self.runner.browse_catalog(keyword=keyword, limit=CATALOG_LIMIT)
+        except Exception as exc:
+            await target.answer(f"Gagal: <code>{html.escape(str(exc))}</code>")
+            return
+        head = f"<b>{total} produk</b>" + (f" · '{html.escape(keyword)}'" if keyword else " (terlaris)")
+        body = html.escape(format_products(products, limit=CATALOG_LIMIT))
+        await target.answer(f"{head}\n<pre>{body}</pre>", reply_markup=menu())
 
     async def status_text(self) -> str:
         s = self.runner.stats()
@@ -268,17 +284,20 @@ class TelegramService:
 
         @r.message(Command("catalog"))
         @self.admin
-        async def catalog(msg: Message) -> None:
+        async def catalog(msg: Message, state: FSMContext) -> None:
             keyword = " ".join((msg.text or "").split()[1:]).strip() or None
-            await msg.answer("Mengambil katalog…")
-            try:
-                products, total = await self.runner.browse_catalog(keyword=keyword, limit=15)
-            except Exception as exc:
-                await msg.answer(f"Gagal: <code>{html.escape(str(exc))}</code>")
-                return
-            head = f"<b>{total} produk</b>" + (f" · '{html.escape(keyword)}'" if keyword else "")
-            body = html.escape(format_products(products, limit=15))
-            await msg.answer(f"{head}\n<pre>{body}</pre>")
+            if keyword:
+                await self.send_catalog(msg, keyword)
+            else:
+                await state.set_state(Forms.catalog_keyword)
+                await msg.answer("Kirim kata kunci produk (mis. indomie), atau /batal.")
+
+        @r.message(Forms.catalog_keyword)
+        @self.admin
+        async def got_catalog_keyword(msg: Message, state: FSMContext) -> None:
+            keyword = (msg.text or "").strip() or None
+            await state.clear()
+            await self.send_catalog(msg, keyword)
 
         @r.message(Command("address"))
         @self.admin
@@ -419,12 +438,10 @@ class TelegramService:
             elif action == "export":
                 await export(target)
             elif action == "catalog":
-                await target.answer("Mengambil katalog (terlaris)…")
-                try:
-                    products, total = await self.runner.browse_catalog(limit=15)
-                    await target.answer(f"<b>{total} produk</b>\n<pre>{html.escape(format_products(products, limit=15))}</pre>")
-                except Exception as exc:
-                    await target.answer(f"Gagal: <code>{html.escape(str(exc))}</code>")
+                await self.send_catalog(target, None)
+            elif action == "search":
+                await state.set_state(Forms.catalog_keyword)
+                await target.answer("Kirim kata kunci produk (mis. indomie), atau /batal.")
             elif action == "metrics":
                 await metrics(target)
             elif action == "health":

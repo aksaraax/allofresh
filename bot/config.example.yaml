@@ -1,48 +1,54 @@
 # AlloFresh bot configuration
-# Salin dari config.example.yaml lalu isi claudexis_key.
-claudexis_key: "GANTI_API_KEY"
-telegram_token: ""
-telegram_admins: []
+# Salin ke config.yaml lalu isi claudexis_key. Nilai di bawah adalah default;
+# hapus yang tidak perlu diubah. Secret bisa lewat env (lihat catatan tiap baris).
 
-store_code: "83504"
-otp_sender: sms
+# --- Wajib ---
+claudexis_key: "GANTI_API_KEY"   # atau env CLAUDEXIS_API_KEY
 
-concurrency: 3
-max_attempts: 3
-send_gap: 2.5
-rate_cooldown: 80
-manual_code_timeout: 300
+# --- Telegram (opsional) ---
+telegram_token: ""               # kosong = Telegram mati; atau env TELEGRAM_BOT_TOKEN
+telegram_admins: []              # [id1, id2]; kosong = semua orang boleh (TIDAK aman)
 
-service_id: 103
-country_id: 91
-price_cap: 1500
-otp_timeout: 180
-otp_interval: 2.5
-min_balance: 500
+# --- Target AlloFresh ---
+store_code: "83504"              # ditimpa otomatis bila auto_store_from_address aktif
+otp_sender: sms                  # hanya sms yang reliable
 
-proxy_mode: direct
-proxies: []
-proxy_fail_cooldown: 120
+# --- Antrean ---
+concurrency: 3                   # job paralel; > 8 berisiko rate limit
+max_attempts: 3                  # percobaan per job
+send_gap: 2.5                    # jeda antar kirim OTP (detik)
+rate_cooldown: 80                # cooldown saat kena rate limit (detik)
+manual_code_timeout: 300         # tunggu kode OTP manual (detik)
 
-auto_profile: true
-finish_orders: false
-order_hold_seconds: 300
+# --- Nomor OTP (Claudexis) ---
+service_id: 103                  # layanan AlloFresh
+country_id: 91                   # Indonesia
+price_cap: 1500                  # harga maks per nomor (Rp)
+otp_timeout: 180                 # tunggu SMS masuk (detik)
+otp_interval: 2.5                # jeda polling SMS (detik)
+min_balance: 500                 # pause bila saldo di bawah ini (Rp)
 
-# Identitas / nama profil
-identity_mode: random      # random = nama Indonesia acak; custom = pakai first_name/last_name
-first_name: ""             # diisi hanya bila identity_mode: custom
+# --- Proxy (opsional) ---
+proxy_mode: direct               # direct | rotate
+proxies: []                      # ["http://user:pass@host:port", ...]; atau env BOT_PROXIES
+proxy_fail_cooldown: 120         # cooldown proxy gagal (detik)
+
+# --- Nama profil ---
+auto_profile: true               # isi nama ke profil setelah registrasi
+identity_mode: random            # random = nama Indonesia acak; custom = pakai first_name/last_name
+first_name: ""                   # hanya dipakai bila identity_mode: custom
 last_name: ""
-name_gender: any           # male | female | any
+name_gender: any                 # male | female | any (untuk mode random)
 
-# Alamat (diisi saat registrasi). Default none = tidak mengisi alamat.
-fill_address: true
-address_mode: none         # none | keyword | manual
-address_keyword: ""        # mis. "Lebak Bulus Jakarta Selatan" (bila address_mode: keyword)
-address_label: Rumah
-auto_store_from_address: true  # tentukan store_code dari toko terdekat alamat
-geocoder: nominatim        # nominatim (gratis) | google
-google_api_key: ""         # wajib bila geocoder: google (atau env GOOGLE_API_KEY)
-# address_manual:          # dipakai bila address_mode: manual
+# --- Alamat (diisi saat registrasi) ---
+fill_address: true               # PUT alamat setelah registrasi
+address_mode: none               # none | keyword | manual
+address_keyword: ""              # mis. "Lebak Bulus Jakarta Selatan"; atau env BOT_ADDRESS_KEYWORD
+address_label: Rumah             # label alamat tersimpan
+auto_store_from_address: true    # store_code = toko terdekat alamat
+geocoder: nominatim              # nominatim (gratis) | google
+google_api_key: ""               # wajib bila geocoder: google; atau env GOOGLE_API_KEY
+# address_manual:                # dipakai bila address_mode: manual
 #   latitude: -6.2916
 #   longitude: 106.7996
 #   street: "Jl. Contoh No. 1"
@@ -51,22 +57,27 @@ google_api_key: ""         # wajib bila geocoder: google (atau env GOOGLE_API_KE
 #   postcode: "12430"
 #   region: "Daerah Khusus Ibukota Jakarta"
 
-# Siklus token
-token_ttl_days: 7
-refresh_margin_hours: 24   # refresh bila sisa < margin
-auto_refresh: false        # loop refresh token di background
-refresh_interval: 1800
-auto_health: false         # loop cek akun hidup/mati
-health_interval: 3600
+# --- Siklus token ---
+token_ttl_days: 7                # perkiraan umur token akses
+refresh_margin_hours: 24         # refresh bila sisa umur < ini
+auto_refresh: false              # loop refresh token di background
+refresh_interval: 1800           # jeda cek refresh (detik)
+auto_health: false               # loop cek akun hidup/mati
+health_interval: 3600            # jeda cek health (detik)
 
-# Ketahanan
-resume_on_start: true      # bereskan order menggantung dari crash sebelumnya
-global_backoff_threshold: 8   # rate-limit beruntun -> pause global
-global_backoff_cooldown: 120
+# --- Ketahanan ---
+resume_on_start: true            # bereskan order menggantung dari crash sebelumnya
+global_backoff_threshold: 8      # rate-limit beruntun -> pause global
+global_backoff_cooldown: 120     # durasi pause global (detik)
 
-# Keamanan: enkripsi token di SQLite (Fernet)
-encrypt_tokens: false
-encrypt_key: ""            # Fernet key, atau env BOT_ENC_KEY
+# --- Order ---
+finish_orders: false             # true = finish order segera (matikan login otomatis)
+order_hold_seconds: 300          # tahan order untuk login otomatis, lalu finish
 
-db_path: data/bot.sqlite3
+# --- Keamanan ---
+encrypt_tokens: false            # enkripsi token di SQLite (Fernet)
+encrypt_key: ""                  # Fernet key; atau env BOT_ENC_KEY
+
+# --- Penyimpanan ---
+db_path: data/bot.sqlite3        # atau env BOT_DB
 export_dir: data/exports
