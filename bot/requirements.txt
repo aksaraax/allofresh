@@ -3,3 +3,5 @@ textual>=8.2
 aiogram>=3.34
 aiosqlite>=0.21
 PyYAML>=6.0
+# hanya dibutuhkan bila encrypt_tokens: true
+cryptography>=43.0

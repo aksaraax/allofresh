@@ -43,9 +43,40 @@ class Settings:
     proxies: list[str] = field(default_factory=list)
     proxy_fail_cooldown: float = 120.0
 
-    # Account profile
+    # Account profile / identity
     auto_profile: bool = True
-    first_name: str = "Aksara"
+    identity_mode: str = "random"  # random | custom
+    first_name: str = ""  # dipakai bila identity_mode=custom (kosong = random)
+    last_name: str = ""
+    name_gender: str = "any"  # male | female | any
+
+    # Address (diisi saat registrasi)
+    fill_address: bool = True
+    address_mode: str = "none"  # none | keyword | manual (opt-in: set keyword + address_keyword)
+    address_keyword: str = ""  # mis. "Lebak Bulus Jakarta Selatan"
+    address_label: str = "Rumah"
+    auto_store_from_address: bool = True  # tentukan store_code dari alamat
+    geocoder: str = "nominatim"  # nominatim | google
+    google_api_key: str = ""
+    # Alamat manual eksplisit (dipakai bila address_mode=manual)
+    address_manual: dict = field(default_factory=dict)
+
+    # Token lifecycle
+    token_ttl_days: float = 7.0
+    refresh_margin_hours: float = 24.0  # refresh bila sisa < margin
+    auto_refresh: bool = False  # loop refresh token di background
+    refresh_interval: float = 1800.0  # jeda cek refresh (detik)
+    auto_health: bool = False  # loop health check akun di background
+    health_interval: float = 3600.0
+
+    # Resume & ketahanan
+    resume_on_start: bool = True
+    global_backoff_threshold: int = 8  # rate-limit beruntun -> pause global
+    global_backoff_cooldown: float = 120.0
+
+    # Keamanan
+    encrypt_tokens: bool = False
+    encrypt_key: str = ""  # Fernet key; atau env BOT_ENC_KEY
 
     # Keep the rental active after registration so the account can auto-login
     # again during the rental window (finish disables further SMS).
@@ -76,6 +107,12 @@ class Settings:
             raw["telegram_token"] = env["TELEGRAM_BOT_TOKEN"]
         if env.get("BOT_DB"):
             raw["db_path"] = env["BOT_DB"]
+        if env.get("GOOGLE_API_KEY"):
+            raw["google_api_key"] = env["GOOGLE_API_KEY"]
+        if env.get("BOT_ENC_KEY"):
+            raw["encrypt_key"] = env["BOT_ENC_KEY"]
+        if env.get("BOT_ADDRESS_KEYWORD"):
+            raw["address_keyword"] = env["BOT_ADDRESS_KEYWORD"]
         if env.get("BOT_PROXIES"):
             raw["proxies"] = [x for x in env["BOT_PROXIES"].split(",") if x.strip()]
         if isinstance(raw.get("proxies"), str):
@@ -90,21 +127,30 @@ class Settings:
                 except (TypeError, ValueError):
                     pass
             raw["telegram_admins"] = admins
-        for name in ("concurrency", "max_attempts", "price_cap", "service_id", "country_id", "min_balance"):
+        for name in ("concurrency", "max_attempts", "price_cap", "service_id", "country_id", "min_balance", "global_backoff_threshold"):
             try:
                 if name in raw and raw[name] is not None:
                     raw[name] = int(raw[name])
             except (TypeError, ValueError):
                 raw.pop(name, None)
-        for name in ("send_gap", "rate_cooldown", "manual_code_timeout", "otp_timeout", "otp_interval", "proxy_fail_cooldown", "order_hold_seconds"):
+        for name in (
+            "send_gap", "rate_cooldown", "manual_code_timeout", "otp_timeout", "otp_interval",
+            "proxy_fail_cooldown", "order_hold_seconds", "token_ttl_days", "refresh_margin_hours",
+            "refresh_interval", "health_interval", "global_backoff_cooldown",
+        ):
             try:
                 if name in raw and raw[name] is not None:
                     raw[name] = float(raw[name])
             except (TypeError, ValueError):
                 raw.pop(name, None)
-        for name in ("auto_profile", "finish_orders"):
+        for name in (
+            "auto_profile", "finish_orders", "fill_address", "auto_store_from_address",
+            "auto_refresh", "auto_health", "resume_on_start", "encrypt_tokens",
+        ):
             if isinstance(raw.get(name), str):
                 raw[name] = raw[name].strip().lower() in ("1", "true", "yes", "ya", "on")
+        if not isinstance(raw.get("address_manual"), dict):
+            raw.pop("address_manual", None)
         known = {f.name for f in fields(Settings)}
         cfg = Settings(**{k: v for k, v in raw.items() if k in known and v is not None})
         if not Path(cfg.db_path).is_absolute():
@@ -130,8 +176,30 @@ class Settings:
             errors.append("proxy_mode harus direct atau rotate")
         if self.otp_sender not in ("sms",):
             errors.append("otp_sender harus sms (WhatsApp belum reliable)")
+        if self.identity_mode not in ("random", "custom"):
+            errors.append("identity_mode harus random atau custom")
+        if self.name_gender not in ("male", "female", "any"):
+            errors.append("name_gender harus male, female, atau any")
+        if self.address_mode not in ("keyword", "manual", "none"):
+            errors.append("address_mode harus keyword, manual, atau none")
+        if self.geocoder not in ("nominatim", "google"):
+            errors.append("geocoder harus nominatim atau google")
+        if self.token_ttl_days <= 0:
+            errors.append("token_ttl_days harus > 0")
+        if self.global_backoff_threshold < 1:
+            errors.append("global_backoff_threshold minimal 1")
         if self.proxy_mode == "rotate" and not self.proxies:
             warnings.append("proxy_mode rotate tapi proxies kosong; jatuh ke direct")
+        if self.identity_mode == "custom" and not self.first_name:
+            warnings.append("identity_mode custom tapi first_name kosong; nama tetap random")
+        if self.address_mode == "keyword" and not self.address_keyword:
+            warnings.append("address_mode keyword tapi address_keyword kosong; alamat tidak diisi")
+        if self.address_mode == "manual" and not self.address_manual:
+            warnings.append("address_mode manual tapi address_manual kosong; alamat tidak diisi")
+        if self.geocoder == "google" and not self.google_api_key:
+            warnings.append("geocoder google tapi google_api_key kosong; pakai nominatim")
+        if self.encrypt_tokens and not self.encrypt_key:
+            warnings.append("encrypt_tokens aktif tapi encrypt_key kosong; token disimpan polos")
         if self.telegram_token and not self.telegram_admins:
             warnings.append("telegram_admins kosong; semua pengguna bisa memakai bot")
         if self.concurrency > 8:
@@ -144,6 +212,8 @@ class Settings:
         data = self.__dict__.copy()
         data["claudexis_key"] = mask(self.claudexis_key)
         data["telegram_token"] = mask(self.telegram_token)
+        data["google_api_key"] = mask(self.google_api_key)
+        data["encrypt_key"] = mask(self.encrypt_key)
         return data
 
 

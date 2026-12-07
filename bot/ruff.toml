@@ -13,3 +13,10 @@ ignore = [
     "ASYNC240", # Path ops on tiny legacy imports
     "RUF012",   # Textual BINDINGS / test class attrs
 ]
+
+[lint.per-file-ignores]
+# Tests use seeded random for deterministic name generation and literal test
+# tokens/keys; neither is a cryptographic use or a real secret.
+"bot/tests/*" = ["S105", "S106", "S311"]
+# Name generation is not a cryptographic use.
+"bot/allofresh/identity.py" = ["S311"]

@@ -138,7 +138,7 @@ class FakeOtp:
 
 
 class FakeClient:
-    instances: list["FakeClient"] = []
+    instances: list[FakeClient] = []
     rate_remaining = 0
     login_invalid: set[str] = set()
     verified_codes: list[str] = []

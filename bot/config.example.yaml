@@ -25,9 +25,48 @@ proxies: []
 proxy_fail_cooldown: 120
 
 auto_profile: true
-first_name: Aksara
 finish_orders: false
 order_hold_seconds: 300
+
+# Identitas / nama profil
+identity_mode: random      # random = nama Indonesia acak; custom = pakai first_name/last_name
+first_name: ""             # diisi hanya bila identity_mode: custom
+last_name: ""
+name_gender: any           # male | female | any
+
+# Alamat (diisi saat registrasi). Default none = tidak mengisi alamat.
+fill_address: true
+address_mode: none         # none | keyword | manual
+address_keyword: ""        # mis. "Lebak Bulus Jakarta Selatan" (bila address_mode: keyword)
+address_label: Rumah
+auto_store_from_address: true  # tentukan store_code dari toko terdekat alamat
+geocoder: nominatim        # nominatim (gratis) | google
+google_api_key: ""         # wajib bila geocoder: google (atau env GOOGLE_API_KEY)
+# address_manual:          # dipakai bila address_mode: manual
+#   latitude: -6.2916
+#   longitude: 106.7996
+#   street: "Jl. Contoh No. 1"
+#   city: "Kota Jakarta Selatan"
+#   district: "Kec. Cilandak"
+#   postcode: "12430"
+#   region: "Daerah Khusus Ibukota Jakarta"
+
+# Siklus token
+token_ttl_days: 7
+refresh_margin_hours: 24   # refresh bila sisa < margin
+auto_refresh: false        # loop refresh token di background
+refresh_interval: 1800
+auto_health: false         # loop cek akun hidup/mati
+health_interval: 3600
+
+# Ketahanan
+resume_on_start: true      # bereskan order menggantung dari crash sebelumnya
+global_backoff_threshold: 8   # rate-limit beruntun -> pause global
+global_backoff_cooldown: 120
+
+# Keamanan: enkripsi token di SQLite (Fernet)
+encrypt_tokens: false
+encrypt_key: ""            # Fernet key, atau env BOT_ENC_KEY
 
 db_path: data/bot.sqlite3
 export_dir: data/exports

@@ -54,10 +54,32 @@ Akun dibuat selama pengujian: 8 (semua tersimpan dengan token, identitas, dan cu
 Total biaya nomor: Rp2.192 (8 × Rp274). Saldo akhir Rp23.134.
 Satu percobaan OTP timeout direfund oleh Claudexis.
 
+## Tambahan (2026-12-07)
+
+- Nama profil: generator nama Indonesia acak (`identity.py`), atau custom via `identity_mode`.
+- Alamat dari kata kunci: `address.py` geocode (Nominatim/Google) →
+  `POST /rest/id_ID/V2/store-selection/stores/customer/save` (toko terdekat + `store_code`) →
+  `PUT /rest/id_ID/V1/transcustomer/me/address` saat registrasi. Diuji live: keyword
+  "Lebak Bulus Jakarta Selatan" → toko 83504 (coverage true).
+- Katalog: `catalog.py` + `GET /api/id_ID/V1/search/products` (guest `83559`). Diuji live:
+  7447 produk, harga/diskon/stok nyata terparsing.
+- Siklus token: `token_expires_at`, `refresh` via `/v1/auth/refresh` (body belum terverifikasi;
+  fallback login ulang), loop `auto_refresh`; health check `customers/me` + loop `auto_health`.
+- Ketahanan: `reconcile()` membereskan order menggantung saat start; backoff global saat
+  rate-limit beruntun; dedup nomor login.
+- Keamanan: enkripsi token Fernet di SQLite (`encrypt_tokens`/`encrypt_key`), prefiks `enc:`.
+- Observabilitas: `store.metrics()` + perintah `metrics`; TUI bertab (Antrean/Akun/Katalog/Log).
+- Verifikasi: 70 unit test lulus; ruff bersih; smoke CLI (help, metrics, address manual) + live
+  geocode→store→katalog berhasil.
+
 ## Batasan
 
 - Login otomatis hanya dalam jendela sewa nomor (order ditahan 300 detik). Setelah itu nomor
   virtual tidak bisa menerima SMS baru; login butuh kode manual dan hanya berguna untuk nomor nyata.
+- Body `/v1/auth/refresh` belum tertangkap; refresh token memakai tebakan field dan jatuh ke
+  login ulang bila gagal. Perlu capture untuk konfirmasi.
+- Param keyword `search/products` (`keyword=`) belum diverifikasi dari capture; subcategory_id sudah.
+- Geocode Nominatim mengirim kata kunci alamat ke OpenStreetMap (pihak ketiga).
 - Bot Telegram belum diuji dengan token asli (token belum diisi). Handler dan FSM sudah dimuat.
 - Mode proxy belum diuji dengan proxy nyata; logika rotasi/cooldown sudah ada.
 - `finish_orders: true` mempercepat pembebasan slot tetapi mematikan login otomatis.

@@ -8,10 +8,11 @@ import sys
 import time
 from pathlib import Path
 
+from .allofresh.catalog import format_products, format_rupiah
 from .allofresh.claudexis import Claudexis
 from .allofresh.config import DEFAULT_CONFIG, Settings
 from .allofresh.runner import Runner
-from .allofresh.store import Store
+from .allofresh.store import Store, make_cipher
 
 LEVEL_MARKS = {
     "info": "·",
@@ -45,6 +46,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("balance", help="cek saldo & harga nomor")
     sub.add_parser("accounts", help="daftar akun tersimpan")
+
+    cat = sub.add_parser("catalog", help="lihat produk & harga di toko terdekat")
+    cat.add_argument("keyword", nargs="?", help="kata kunci pencarian produk")
+    cat.add_argument("--subcategory", help="subcategory_id")
+    cat.add_argument("--limit", type=int, default=20)
+    cat.add_argument("--order", help="best_sellers|price_low_to_high|price_high_to_low|discount_percent")
+
+    adr = sub.add_parser("address", help="pratinjau alamat & toko dari kata kunci")
+    adr.add_argument("keyword", nargs="?", help="kata kunci alamat (default dari config)")
+
+    ref = sub.add_parser("refresh", help="perpanjang token akun")
+    ref.add_argument("phones", nargs="*", help="nomor tertentu; kosong = semua yang mau kedaluwarsa")
+
+    hp = sub.add_parser("health", help="cek akun masih hidup")
+    hp.add_argument("phones", nargs="*", help="nomor tertentu; kosong = semua")
+
+    sub.add_parser("metrics", help="statistik registrasi & biaya")
     imp = sub.add_parser("import-legacy", help="impor akun dari folder JSON lama")
     imp.add_argument("folder")
     sub.add_parser("doctor", help="periksa konfigurasi & konektivitas")
@@ -64,18 +82,26 @@ def make_settings(args: argparse.Namespace) -> Settings:
     return cfg
 
 
-async def open_app(cfg: Settings):
-    store = Store(cfg.db_path)
+def build_store(cfg: Settings) -> Store:
+    cipher = make_cipher(cfg.encrypt_key) if cfg.encrypt_tokens else None
+    return Store(cfg.db_path, cipher=cipher)
+
+
+async def open_app(cfg: Settings, *, reconcile: bool = False):
+    store = build_store(cfg)
     await store.open()
     otp = Claudexis(cfg.claudexis_key)
     runner = Runner(cfg, store, otp)
+    if reconcile:
+        await runner.reconcile()
+        runner.start_background()
     return store, otp, runner
 
 
 async def run_headless(
     cfg: Settings, *, register: int | None, phones: list[str], codes: list[str], confirm: bool = False
 ) -> int:
-    store, otp, runner = await open_app(cfg)
+    store, otp, runner = await open_app(cfg, reconcile=True)
     code_task: asyncio.Task | None = None
     code_queue = list(codes)
     manual_attempts = 0
@@ -154,7 +180,7 @@ async def cmd_balance(cfg: Settings) -> int:
 
 
 async def cmd_accounts(cfg: Settings) -> int:
-    store = Store(cfg.db_path)
+    store = build_store(cfg)
     await store.open()
     try:
         rows = await store.all_accounts()
@@ -180,7 +206,7 @@ async def cmd_import(cfg: Settings, folder: str) -> int:
     if not path.is_dir():
         print(f"folder tidak ada: {folder}")
         return 1
-    store = Store(cfg.db_path)
+    store = build_store(cfg)
     await store.open()
     count = 0
     try:
@@ -219,8 +245,103 @@ async def cmd_import(cfg: Settings, folder: str) -> int:
     return 0
 
 
+async def cmd_catalog(cfg: Settings, args: argparse.Namespace) -> int:
+    store, otp, runner = await open_app(cfg)
+    try:
+        products, total = await runner.browse_catalog(
+            keyword=args.keyword, subcategory_id=args.subcategory, limit=args.limit, order=args.order
+        )
+        print(f"toko {cfg.store_code} · {total} produk" + (f" untuk '{args.keyword}'" if args.keyword else ""))
+        print(format_products(products, limit=args.limit))
+    except Exception as exc:
+        print(f"gagal ambil katalog: {exc}")
+        return 1
+    finally:
+        await otp.__aexit__()
+        await store.close()
+    return 0
+
+
+async def cmd_address(cfg: Settings, keyword: str | None) -> int:
+    store, otp, runner = await open_app(cfg)
+    try:
+        preview = await runner.address_preview(keyword)
+        if not preview:
+            print("alamat tidak ditemukan (cek address_keyword / geocoder)")
+            return 1
+        print(f"alamat     : {preview['display_name']}")
+        print(f"kota       : {preview['city']}  kec: {preview['district']}  pos: {preview['postcode']}")
+        print(f"koordinat  : {preview['lat']}, {preview['lng']}")
+        print(f"toko terpilih: {preview['store_code']}")
+    except Exception as exc:
+        print(f"gagal: {exc}")
+        return 1
+    finally:
+        await otp.__aexit__()
+        await store.close()
+    return 0
+
+
+async def cmd_refresh(cfg: Settings, phones: list[str]) -> int:
+    store, otp, runner = await open_app(cfg)
+    try:
+        if phones:
+            from .allofresh.runner import normalize_phone
+
+            ok = 0
+            for phone in phones:
+                if await runner.refresh_account(normalize_phone(phone)):
+                    ok += 1
+            print(f"{ok}/{len(phones)} token diperpanjang")
+        else:
+            done = await runner.refresh_expiring()
+            print(f"{done} token diperpanjang")
+    finally:
+        await runner.stop()
+        await otp.__aexit__()
+        await store.close()
+    return 0
+
+
+async def cmd_health(cfg: Settings, phones: list[str]) -> int:
+    store, otp, runner = await open_app(cfg)
+    try:
+        if phones:
+            from .allofresh.runner import normalize_phone
+
+            for phone in phones:
+                p = normalize_phone(phone)
+                print(f"{p}: {await runner.check_account(p)}")
+        else:
+            out = await runner.check_all()
+            print(f"hidup {out['alive']} · mati {out['dead']} · ragu {out['unknown']}")
+    finally:
+        await otp.__aexit__()
+        await store.close()
+    return 0
+
+
+async def cmd_metrics(cfg: Settings) -> int:
+    store = build_store(cfg)
+    await store.open()
+    try:
+        m = await store.metrics()
+    finally:
+        await store.close()
+    print("statistik:")
+    print(f"  akun tersimpan : {m['accounts']}")
+    print(f"  job total      : {m['jobs_total']} (24j: {m['jobs_window']})")
+    print(f"  sukses/gagal   : {m['success']}/{m['failed']}  rate {m['success_rate']*100:.0f}%")
+    print(f"  OTP timeout    : {m['otp_timeouts']}")
+    print(f"  biaya total    : {format_rupiah(int(m['spent_total']))}")
+    print(f"  biaya/sukses   : {format_rupiah(int(m['cost_per_success']))}")
+    print(f"  per mode       : {m['by_mode']}")
+    print(f"  per status     : {m['by_status']}")
+    return 0
+
+
 async def cmd_export(cfg: Settings, out: str | None) -> int:
-    store = Store(cfg.db_path)
+    store = build_store(cfg)
     await store.open()
     try:
         path = out or os.path.join(cfg.export_dir, f"accounts-{time.strftime('%Y%m%d-%H%M%S')}.csv")
@@ -239,6 +360,10 @@ async def cmd_doctor(cfg: Settings) -> int:
     print(f"  price cap   : Rp{cfg.price_cap:,}")
     print(f"  proxy       : {cfg.proxy_mode} ({len(cfg.proxies)} entri)")
     print(f"  telegram    : {'aktif' if cfg.telegram_token else 'nonaktif'}")
+    print(f"  identitas   : {cfg.identity_mode} (gender {cfg.name_gender})")
+    print(f"  alamat      : {cfg.address_mode}" + (f" '{cfg.address_keyword}' via {cfg.geocoder}" if cfg.address_mode == 'keyword' else ""))
+    print(f"  token ttl   : {cfg.token_ttl_days:g} hari · auto_refresh {cfg.auto_refresh} · auto_health {cfg.auto_health}")
+    print(f"  enkripsi    : {'aktif' if cfg.encrypt_tokens and cfg.encrypt_key else 'nonaktif'}")
     async with Claudexis(cfg.claudexis_key) as otp:
         try:
             bal = await otp.balance()
@@ -248,7 +373,7 @@ async def cmd_doctor(cfg: Settings) -> int:
         except Exception as exc:
             print(f"Claudexis gagal: {exc}")
             return 1
-    store = Store(cfg.db_path)
+    store = build_store(cfg)
     await store.open()
     print(f"akun tersimpan: {await store.counts()}")
     await store.close()
@@ -296,6 +421,16 @@ def main(argv: list[str] | None = None) -> int:
             return await cmd_balance(cfg)
         if args.cmd == "accounts":
             return await cmd_accounts(cfg)
+        if args.cmd == "catalog":
+            return await cmd_catalog(cfg, args)
+        if args.cmd == "address":
+            return await cmd_address(cfg, args.keyword)
+        if args.cmd == "refresh":
+            return await cmd_refresh(cfg, args.phones)
+        if args.cmd == "health":
+            return await cmd_health(cfg, args.phones)
+        if args.cmd == "metrics":
+            return await cmd_metrics(cfg)
         if args.cmd == "import-legacy":
             return await cmd_import(cfg, args.folder)
         if args.cmd == "export":
@@ -316,7 +451,7 @@ def main(argv: list[str] | None = None) -> int:
 async def run_telegram(cfg: Settings) -> None:
     from .allofresh.telegram import TelegramService
 
-    store, otp, runner = await open_app(cfg)
+    store, otp, runner = await open_app(cfg, reconcile=True)
     service = TelegramService(cfg, runner)
     try:
         await service.start()

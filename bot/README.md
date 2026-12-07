@@ -11,11 +11,18 @@ yang tersedia.
 
 - Registrasi paralel dengan antrean, concurrency, dan jeda kirim OTP.
 - Device fingerprint baru untuk setiap percobaan → menembus limit registrasi per device.
-- Rotasi proxy dan cooldown otomatis saat kena rate limit.
+- Nama profil Indonesia otomatis acak, atau custom (`identity_mode`).
+- Alamat registrasi dari kata kunci: geocode → toko terdekat otomatis → simpan alamat
+  (`address_mode: keyword`). Dukung alamat manual dan geocoder Nominatim/Google.
+- Lihat produk, harga, diskon, dan stok di toko terdekat (`catalog`).
+- Perpanjang token otomatis sebelum kedaluwarsa (`refresh`, `auto_refresh`) dan cek
+  akun hidup/mati (`health`, `auto_health`).
+- Resume setelah crash: order Claudexis menggantung dibereskan saat start.
+- Backoff global saat rate-limit beruntun; rotasi proxy dan cooldown per job.
 - Retry berlapis untuk transport, OTP telat, kode salah, dan flow kedaluwarsa.
 - OTP otomatis dari Claudexis; kode manual didukung untuk login nomor nyata.
-- Penyimpanan akun SQLite + ekspor CSV (nomor, token, identitas, waktu).
-- TUI operasional dan bot Telegram dengan kontrol admin.
+- Penyimpanan akun SQLite (token opsional dienkripsi Fernet) + ekspor CSV + metrics.
+- TUI bertab (Antrean/Akun/Katalog/Log) dan bot Telegram dengan kontrol admin.
 - Guard saldo: berhenti bila saldo Claudexis tidak cukup.
 
 ## Instalasi
@@ -54,16 +61,42 @@ bot\.venv\Scripts\python.exe -m bot export -o accounts.csv
 bot\.venv\Scripts\python.exe -m bot import-legacy accounts
 bot\.venv\Scripts\python.exe -m bot balance
 bot\.venv\Scripts\python.exe -m bot accounts
+bot\.venv\Scripts\python.exe -m bot address "Lebak Bulus Jakarta Selatan"
+bot\.venv\Scripts\python.exe -m bot catalog "indomie"
+bot\.venv\Scripts\python.exe -m bot refresh            # semua token yang mau kedaluwarsa
+bot\.venv\Scripts\python.exe -m bot health             # cek semua akun hidup/mati
+bot\.venv\Scripts\python.exe -m bot metrics
 bot\.venv\Scripts\python.exe -m bot doctor
 ```
 
+### Alamat & nama
+
+Atur alamat lewat config, env, atau TUI/Telegram — cukup kata kunci, sisanya dicocokkan
+otomatis:
+
+```yaml
+address_mode: keyword
+address_keyword: "Lebak Bulus Jakarta Selatan"
+auto_store_from_address: true   # store_code diambil dari toko terdekat alamat
+geocoder: nominatim             # atau google + google_api_key
+```
+
+Env: `BOT_ADDRESS_KEYWORD`, `GOOGLE_API_KEY`. Nama profil acak (Indonesia) secara default;
+untuk custom set `identity_mode: custom` dengan `first_name`/`last_name`. Pratinjau tanpa
+registrasi: `address "<kata kunci>"`.
+
 ### TUI
+
+Tab: **Antrean** (job), **Akun** (akun tersimpan + health + kedaluwarsa), **Katalog**
+(cari produk & harga di toko terdekat), **Log**.
 
 | Tombol | Aksi |
 |---|---|
 | `r` | Registrasi (jumlah + harga maksimum) |
 | `l` | Login nomor tersimpan |
 | `c` | Kirim kode OTP manual |
+| `f` | Perpanjang token yang mau kedaluwarsa |
+| `h` | Cek akun hidup/mati |
 | `p` | Pause / lanjut |
 | `s` | Stop semua job |
 | `e` | Ekspor CSV |
@@ -73,7 +106,8 @@ bot\.venv\Scripts\python.exe -m bot doctor
 ### Telegram
 
 Perintah: `/start` `/status` `/register` `/login` `/code` `/pause` `/resume` `/stop`
-`/balance` `/accounts` `/export` `/settings`.
+`/balance` `/accounts` `/catalog [kata kunci]` `/address [kata kunci]` `/refresh [nomor...]`
+`/health` `/metrics` `/export` `/settings`.
 
 `/code 123456` mengisi job yang menunggu kode; `/code <job> <kode>` untuk job tertentu.
 Bila `telegram_admins` kosong, semua pengguna diizinkan — tambahkan ID agar aman.
@@ -114,15 +148,18 @@ registrasi.
 bot/
   config.yaml            # konfigurasi runtime (gitignored)
   allofresh/
-    api.py               # klien HTTP AlloFresh
+    api.py               # klien HTTP AlloFresh (auth, store, alamat, katalog, refresh)
     claudexis.py         # klien OTP Claudexis
     config.py            # loader konfigurasi
     errors.py            # klasifikasi error
+    identity.py          # generator nama Indonesia (random/custom)
+    address.py           # geocode kata kunci + payload alamat
+    catalog.py           # parse & format produk/harga
     proxy.py             # pool proxy + cooldown
     runner.py            # antrean dan orkestrasi job
-    store.py             # SQLite akun/job + ekspor
+    store.py             # SQLite akun/job + enkripsi + metrics + ekspor
     telegram.py          # antarmuka Telegram
-    tui.py               # antarmuka Textual
+    tui.py               # antarmuka Textual (tab)
   main.py                # CLI
 ```
 
@@ -141,5 +178,10 @@ bot/
 
 - Harga nomor berubah-ubah; `price_cap` membatasi biaya. Default Rp1.500.
 - Order yang sudah menerima SMS tidak bisa direfund.
-- Simpan `bot/data` dan CSV karena berisi token akun.
-- `source-code` auth memakai `83504`; kode toko katalog lain tidak dipakai di alur ini.
+- Simpan `bot/data` dan CSV karena berisi token akun. Aktifkan `encrypt_tokens` + `encrypt_key`
+  (Fernet) untuk enkripsi token di SQLite.
+- `source-code` auth memakai `83504`; katalog/store-selection memakai `83559`. `auto_store_from_address`
+  menimpa `store_code` dengan toko terdekat alamat.
+- Geocode Nominatim mengirim kata kunci alamat ke OpenStreetMap; pakai `geocoder: google` bila perlu.
+- Endpoint `/v1/auth/refresh` belum tertangkap body-nya; bila refresh gagal, bot jatuh ke login ulang
+  (hanya berhasil dalam jendela sewa nomor / nomor nyata).

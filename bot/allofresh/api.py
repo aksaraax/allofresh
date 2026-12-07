@@ -15,6 +15,10 @@ BASE_URL = "https://allofresh.id"
 API = "/api/id_ID"
 REST = "/rest/id_ID"
 
+# source-code seen in the captured traffic: auth store vs. guest/catalog store.
+AUTH_SOURCE = "83504"
+CATALOG_SOURCE = "83559"
+
 AUTH_HEADERS = {
     "user-agent": "Dart/3.5 (dart:io)",
     "mobile-version": "3.1.0 (30010001)",
@@ -56,10 +60,10 @@ class AlloFreshClient:
     async def __aexit__(self, *exc: object) -> None:
         await self._client.aclose()
 
-    def _headers(self, token: str | None = None) -> dict[str, str]:
+    def _headers(self, token: str | None = None, source: str | None = None) -> dict[str, str]:
         h = {
             **AUTH_HEADERS,
-            "source-code": self.store_code,
+            "source-code": source or self.store_code,
             "x-request-id": str(uuid.uuid4()),
             **self.identity,
         }
@@ -74,9 +78,10 @@ class AlloFreshClient:
         *,
         body: dict | None = None,
         token: str | None = None,
+        source: str | None = None,
         retries: int = 3,
     ) -> Any:
-        headers = self._headers(token)
+        headers = self._headers(token, source)
         data = None
         if body is not None:
             headers["content-type"] = "application/json"
@@ -141,14 +146,103 @@ class AlloFreshClient:
     async def me(self, token: str) -> dict:
         return await self._request("GET", f"{REST}/V1/customers/me", token=token)
 
-    async def save_profile(self, token: str, customer: dict, firstname: str) -> dict:
+    async def save_profile(self, token: str, customer: dict, firstname: str, lastname: str = "") -> dict:
         customer = dict(customer)
         customer["firstname"] = firstname
-        customer["lastname"] = ""
+        customer["lastname"] = lastname
         return await self._request(
             "PUT", f"{REST}/V1/transcustomer/me", token=token, body={"customer": customer}
+        )
+
+    async def refresh(self, refresh_token: str) -> dict:
+        """Exchange a refresh token for a new access token.
+
+        Captured flow uses ``POST /api/id_ID/v1/auth/refresh``; the body shape was
+        not captured, so both common field names are sent.
+        """
+        return await self._request(
+            "POST",
+            f"{API}/v1/auth/refresh",
+            body={"refresh_token": refresh_token, "token": refresh_token},
+        )
+
+    # -- store selection + address (used at registration) ------------------
+    async def store_for_location(self, latitude: float, longitude: float) -> dict:
+        """Nearest coverage store for a lat/lng.
+
+        ``POST /rest/id_ID/V2/store-selection/stores/customer/save`` →
+        ``{selected_store, store{source_code, name, city, street, postcode,
+        extension_attributes{distance, sla_minutes}}, is_coverage}``.
+        """
+        return await self._request(
+            "POST",
+            f"{REST}/V2/store-selection/stores/customer/save",
+            body={"latitude": latitude, "longitude": longitude},
+            source=CATALOG_SOURCE,
+        )
+
+    async def put_address(self, token: str, address_data: dict) -> dict:
+        """Save the customer's shipping/billing address (used at registration).
+
+        ``PUT /rest/id_ID/V1/transcustomer/me/address`` with ``{addressData: {...}}``.
+        """
+        return await self._request(
+            "PUT",
+            f"{REST}/V1/transcustomer/me/address",
+            token=token,
+            body={"addressData": address_data},
+            source=AUTH_SOURCE,
+        )
+
+    # -- catalog -----------------------------------------------------------
+    async def search_products(
+        self,
+        *,
+        keyword: str | None = None,
+        subcategory_id: int | str | None = None,
+        limit: int = 15,
+        order: str | None = None,
+        store_code: str | None = None,
+        token: str | None = None,
+    ) -> dict:
+        """Catalog product search for a store.
+
+        ``GET /api/id_ID/V1/search/products`` with ``source_code`` = store. Returns
+        ``data.products[]`` with ``final_price``, ``price``, ``stock`` etc.
+        """
+        src = store_code or self.store_code
+        params = [f"source_code={quote(str(src))}", "csa=true", "oos=false", f"limit={int(limit)}"]
+        if keyword:
+            params.append(f"keyword={quote(keyword)}")
+        if subcategory_id is not None:
+            params.append(f"subcategory_id={quote(str(subcategory_id))}")
+        if order:
+            params.append(f"order={quote(order)}")
+        return await self._request(
+            "GET", f"{API}/V1/search/products?{'&'.join(params)}", source=src, token=token
+        )
+
+    async def search_keywords(self, keyword: str, store_code: str | None = None) -> dict:
+        """Keyword suggestions: ``GET /api/id_ID/V1/search/keywords``."""
+        src = store_code or self.store_code
+        return await self._request(
+            "GET",
+            f"{API}/V1/search/keywords?source_code={quote(str(src))}&keyword={quote(keyword)}",
+            source=src,
+        )
+
+    async def categories_tree(self, store_code: str | None = None) -> dict:
+        """Category tree: ``GET /api/id_ID/V1/categories/tree``."""
+        src = store_code or self.store_code
+        return await self._request(
+            "GET", f"{API}/V1/categories/tree?source_code={quote(str(src))}", source=src
         )
 
 
 def token_from(payload: dict) -> str | None:
     return ((payload or {}).get("data") or {}).get("access_token")
+
+
+def refresh_token_from(payload: dict) -> str | None:
+    data = (payload or {}).get("data") or {}
+    return data.get("refresh_token") or data.get("refreshToken")

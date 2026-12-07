@@ -21,8 +21,9 @@ from aiogram.types import (
     Message,
 )
 
+from .catalog import format_products, format_rupiah
 from .config import Settings
-from .runner import Runner
+from .runner import Runner, normalize_phone
 
 LEVEL_ICON = {"info": "·", "warn": "!", "error": "✗", "success": "✓", "code": "→"}
 
@@ -43,6 +44,11 @@ def menu() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="Status", callback_data="act:status"),
                 InlineKeyboardButton(text="Saldo", callback_data="act:balance"),
+            ],
+            [
+                InlineKeyboardButton(text="Katalog", callback_data="act:catalog"),
+                InlineKeyboardButton(text="Metrics", callback_data="act:metrics"),
+                InlineKeyboardButton(text="Health", callback_data="act:health"),
             ],
             [
                 InlineKeyboardButton(text="Pause", callback_data="act:pause"),
@@ -260,6 +266,73 @@ class TelegramService:
             count = await self.runner.store.export_csv(path)
             await msg.answer_document(FSInputFile(path), caption=f"{count} akun")
 
+        @r.message(Command("catalog"))
+        @self.admin
+        async def catalog(msg: Message) -> None:
+            keyword = " ".join((msg.text or "").split()[1:]).strip() or None
+            await msg.answer("Mengambil katalog…")
+            try:
+                products, total = await self.runner.browse_catalog(keyword=keyword, limit=15)
+            except Exception as exc:
+                await msg.answer(f"Gagal: <code>{html.escape(str(exc))}</code>")
+                return
+            head = f"<b>{total} produk</b>" + (f" · '{html.escape(keyword)}'" if keyword else "")
+            body = html.escape(format_products(products, limit=15))
+            await msg.answer(f"{head}\n<pre>{body}</pre>")
+
+        @r.message(Command("address"))
+        @self.admin
+        async def address(msg: Message) -> None:
+            keyword = " ".join((msg.text or "").split()[1:]).strip() or None
+            await msg.answer("Mencari alamat…")
+            try:
+                preview = await self.runner.address_preview(keyword)
+            except Exception as exc:
+                await msg.answer(f"Gagal: <code>{html.escape(str(exc))}</code>")
+                return
+            if not preview:
+                await msg.answer("Alamat tidak ditemukan (cek address_keyword / geocoder).")
+                return
+            await msg.answer(
+                f"<b>Alamat</b>\n{html.escape(preview['display_name'])}\n"
+                f"kota {html.escape(preview['city'])} · kec {html.escape(preview['district'])} · pos {preview['postcode']}\n"
+                f"toko terpilih: <code>{preview['store_code']}</code>"
+            )
+
+        @r.message(Command("refresh"))
+        @self.admin
+        async def refresh(msg: Message) -> None:
+            phones = [p for p in (msg.text or "").split()[1:]]
+            await msg.answer("Memperpanjang token…")
+            if phones:
+                ok = 0
+                for phone in phones:
+                    if await self.runner.refresh_account(normalize_phone(phone)):
+                        ok += 1
+                await msg.answer(f"{ok}/{len(phones)} token diperpanjang.")
+            else:
+                done = await self.runner.refresh_expiring()
+                await msg.answer(f"{done} token diperpanjang.")
+
+        @r.message(Command("health"))
+        @self.admin
+        async def health(msg: Message) -> None:
+            await msg.answer("Mengecek akun…")
+            out = await self.runner.check_all()
+            await msg.answer(f"Hidup {out['alive']} · mati {out['dead']} · ragu {out['unknown']}")
+
+        @r.message(Command("metrics"))
+        @self.admin
+        async def metrics(msg: Message) -> None:
+            m = await self.runner.store.metrics()
+            await msg.answer(
+                "<b>Statistik</b>\n"
+                f"akun {m['accounts']} · job {m['jobs_total']} (24j {m['jobs_window']})\n"
+                f"sukses {m['success']} · gagal {m['failed']} · rate {m['success_rate']*100:.0f}%\n"
+                f"OTP timeout {m['otp_timeouts']}\n"
+                f"biaya total {format_rupiah(int(m['spent_total']))} · per sukses {format_rupiah(int(m['cost_per_success']))}"
+            )
+
         @r.message(Command("settings"))
         @self.admin
         async def settings(msg: Message) -> None:
@@ -345,8 +418,24 @@ class TelegramService:
                 await target.answer(f"Saldo: <b>Rp{await self.fresh_balance(force=True):,}</b>")
             elif action == "export":
                 await export(target)
+            elif action == "catalog":
+                await target.answer("Mengambil katalog (terlaris)…")
+                try:
+                    products, total = await self.runner.browse_catalog(limit=15)
+                    await target.answer(f"<b>{total} produk</b>\n<pre>{html.escape(format_products(products, limit=15))}</pre>")
+                except Exception as exc:
+                    await target.answer(f"Gagal: <code>{html.escape(str(exc))}</code>")
+            elif action == "metrics":
+                await metrics(target)
+            elif action == "health":
+                await target.answer("Mengecek akun…")
+                out = await self.runner.check_all()
+                await target.answer(f"Hidup {out['alive']} · mati {out['dead']} · ragu {out['unknown']}")
 
         @r.message()
         @self.admin
         async def fallback(msg: Message) -> None:
-            await msg.answer("Perintah: /start /status /register /login /code /pause /resume /stop /balance /accounts /export /settings")
+            await msg.answer(
+                "Perintah: /start /status /register /login /code /pause /resume /stop "
+                "/balance /accounts /catalog /address /refresh /health /metrics /export /settings"
+            )

@@ -10,9 +10,12 @@ from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
-from .api import AlloFreshClient, new_identity, token_from
+from . import address as addr
+from .api import AlloFreshClient, new_identity, refresh_token_from, token_from
+from .catalog import Product, parse_products, total_count
 from .claudexis import Claudexis, ClaudexisError, sms_items
 from .config import Settings
+from .identity import resolve_name
 from .errors import (
     AlloFreshError,
     is_device_limit,
@@ -59,6 +62,8 @@ class Job:
     customer_id: int | None = None
     order_ref: str | None = None
     identity: dict[str, str] | None = None
+    firstname: str = ""
+    lastname: str = ""
     waiting_code: bool = False
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -105,6 +110,14 @@ class Runner:
         self.total_queued = 0
         self.total_success = 0
         self.total_failed = 0
+        # Resolved location (geocoded once from address_keyword) + store override.
+        self._geo: addr.GeoResult | None = None
+        self._location_done = False
+        self._location_lock = asyncio.Lock()
+        # Global backoff: consecutive rate-limit hits across all jobs.
+        self._rate_streak = 0
+        self._refresher: asyncio.Task | None = None
+        self._healther: asyncio.Task | None = None
 
     # -- events ------------------------------------------------------------
     def _background(self, coro: Coroutine[Any, Any, Any]) -> None:
@@ -151,13 +164,23 @@ class Runner:
         return ids
 
     def enqueue_login(self, phones: list[str]) -> list[int]:
+        active = {j.phone for j in self.jobs.values() if j.mode == "login" and j.active}
         ids = []
+        seen: set[str] = set()
+        skipped = 0
         for phone in phones:
             phone = normalize_phone(phone)
+            if phone in active or phone in seen:
+                skipped += 1
+                continue
+            seen.add(phone)
             job = self._new("login", phone)
             ids.append(job.id)
             self._spawn(job)
-        self.emit("info", f"{len(phones)} job login ditambahkan")
+        msg = f"{len(ids)} job login ditambahkan"
+        if skipped:
+            msg += f" ({skipped} duplikat dilewati)"
+        self.emit("info", msg)
         return ids
 
     def _spawn(self, job: Job) -> None:
@@ -304,6 +327,260 @@ class Runner:
     def waiting_jobs(self) -> list[Job]:
         return [j for j in self.jobs.values() if j.waiting_code]
 
+    # -- location + identity ----------------------------------------------
+    async def ensure_location(self, force: bool = False) -> addr.GeoResult | None:
+        """Geocode address_keyword once and, if enabled, pin the nearest store.
+
+        Overrides ``self.s.store_code`` with the resolved coverage store so every
+        later client call targets the right outlet. Returns the GeoResult or None.
+        """
+        if self.s.address_mode == "none":
+            return None
+        async with self._location_lock:
+            if self._location_done and not force:
+                return self._geo
+            geo: addr.GeoResult | None = None
+            if self.s.address_mode == "manual" and self.s.address_manual:
+                m = self.s.address_manual
+                try:
+                    geo = addr.GeoResult(
+                        lat=float(m.get("latitude") or m.get("lat") or 0.0),
+                        lng=float(m.get("longitude") or m.get("lng") or 0.0),
+                        display_name=m.get("street") or m.get("display_name") or "",
+                        street=m.get("street", ""),
+                        city=m.get("city", ""),
+                        district=m.get("district", ""),
+                        postcode=str(m.get("postcode") or ""),
+                        region=m.get("region", ""),
+                        place_name=m.get("place_name") or m.get("city") or "",
+                    )
+                except (TypeError, ValueError):
+                    geo = None
+            elif self.s.address_mode == "keyword" and self.s.address_keyword:
+                try:
+                    geo = await addr.geocode(
+                        self.s.address_keyword,
+                        geocoder=self.s.geocoder,
+                        google_api_key=self.s.google_api_key,
+                    )
+                except Exception as exc:
+                    self.emit("warn", f"geocode gagal: {exc}")
+            if geo and self.s.auto_store_from_address and geo.lat and geo.lng:
+                try:
+                    async with AlloFreshClient(new_identity(), self.s.store_code) as af:
+                        await af.handshake()
+                        resp = await af.store_for_location(geo.lat, geo.lng)
+                    store = resp.get("store") or {}
+                    code = resp.get("selected_store") or store.get("source_code")
+                    if code:
+                        self.s.store_code = str(code)
+                        name = store.get("name") or "toko"
+                        cover = "" if resp.get("is_coverage", True) else " (DI LUAR cakupan!)"
+                        self.emit("info", f"toko terdekat: {name} [{code}]{cover}")
+                        if not resp.get("is_coverage", True):
+                            self.emit("warn", "alamat di luar cakupan AlloFresh")
+                except Exception as exc:
+                    self.emit("warn", f"store-selection gagal: {exc}")
+            self._geo = geo
+            self._location_done = True
+            if geo:
+                self.emit("info", f"alamat: {geo.display_name or self.s.address_keyword}")
+            return geo
+
+    def _job_name(self, job: Job) -> tuple[str, str]:
+        if not job.firstname:
+            first, last = resolve_name(
+                self.s.identity_mode, self.s.first_name, self.s.last_name, self.s.name_gender
+            )
+            job.firstname, job.lastname = first, last
+        return job.firstname, job.lastname
+
+    def _expiry(self) -> float:
+        return time.time() + self.s.token_ttl_days * 86400.0
+
+    async def _apply_address(self, af: AlloFreshClient, token: str, job: Job, me: dict) -> dict | None:
+        """PUT the shipping address after a successful registration."""
+        if not self.s.fill_address or not self._geo:
+            return None
+        first, last = self._job_name(job)
+        payload = addr.build_address_payload(
+            self._geo, first, last, job.phone or "", me.get("id"), label=self.s.address_label
+        )
+        try:
+            await af.put_address(token, payload)
+            job.step = "alamat disimpan"
+            return payload
+        except Exception as exc:
+            self.emit("warn", f"simpan alamat gagal: {exc}", job)
+            return None
+
+    # -- global backoff ----------------------------------------------------
+    def _note_rate(self) -> None:
+        self._rate_streak += 1
+        if self._rate_streak >= self.s.global_backoff_threshold and not self.paused:
+            self.emit("warn", f"rate-limit beruntun {self._rate_streak}x — backoff global {int(self.s.global_backoff_cooldown)}s")
+            self.pause()
+            self._background(self._global_backoff())
+
+    def _note_ok(self) -> None:
+        self._rate_streak = 0
+
+    async def _global_backoff(self) -> None:
+        await asyncio.sleep(self.s.global_backoff_cooldown)
+        self._rate_streak = 0
+        self.resume()
+
+    # -- token refresh + health + resume -----------------------------------
+    async def refresh_account(self, phone: str) -> bool:
+        """Renew an account's access token via the refresh endpoint, else re-login."""
+        account = await self.store.get_account(phone)
+        if not account or not account.get("token"):
+            return False
+        identity = account["identity"]
+        refresh_tok = account.get("refresh_token")
+        if refresh_tok:
+            try:
+                async with AlloFreshClient(identity, self.s.store_code) as af:
+                    await af.handshake()
+                    payload = await af.refresh(refresh_tok)
+                token = token_from(payload)
+                if token:
+                    await self.store.update_token(
+                        phone, token,
+                        refresh_token=refresh_token_from(payload),
+                        expires_at=self._expiry(),
+                    )
+                    self.emit("success", f"token {phone} diperpanjang")
+                    return True
+            except Exception as exc:
+                self.emit("warn", f"refresh {phone} gagal ({exc}); coba login ulang")
+        # fallback: re-login (only works inside the rental window / real number)
+        self.enqueue_login([phone])
+        return False
+
+    async def refresh_expiring(self) -> int:
+        margin = time.time() + self.s.refresh_margin_hours * 3600.0
+        accounts = await self.store.expiring_accounts(margin)
+        done = 0
+        for account in accounts:
+            if self.stopped:
+                break
+            if await self.refresh_account(account["phone"]):
+                done += 1
+            await asyncio.sleep(0.5)
+        if accounts:
+            self.emit("info", f"refresh: {done}/{len(accounts)} token diperpanjang")
+        return done
+
+    async def check_account(self, phone: str) -> str:
+        """Ping customers/me with the stored token; set health alive|dead|unknown."""
+        account = await self.store.get_account(phone)
+        if not account or not account.get("token"):
+            await self.store.set_health(phone, "unknown")
+            return "unknown"
+        try:
+            async with AlloFreshClient(account["identity"], account.get("store_code") or self.s.store_code) as af:
+                await af.handshake()
+                me = await af.me(account["token"])
+            health = "alive" if me and me.get("id") else "dead"
+        except AlloFreshError as err:
+            health = "dead" if err.status in (401, 403) else "unknown"
+        except Exception:
+            health = "unknown"
+        await self.store.set_health(phone, health)
+        return health
+
+    async def check_all(self) -> dict[str, int]:
+        out = {"alive": 0, "dead": 0, "unknown": 0}
+        for account in await self.store.accounts_with_token():
+            if self.stopped:
+                break
+            out[await self.check_account(account["phone"])] += 1
+            await asyncio.sleep(0.4)
+        self.emit("info", f"health: {out['alive']} hidup, {out['dead']} mati, {out['unknown']} ragu")
+        return out
+
+    async def reconcile(self) -> None:
+        """Crash recovery: cancel/finish Claudexis holds with no owning job.
+
+        Called at startup. In-memory jobs are gone after a restart, so any order
+        still held from a previous run leaks a slot; free it unless the account
+        row is fresh enough to still want auto-login.
+        """
+        if not self.s.resume_on_start:
+            return
+        try:
+            held = await self.store.held_order_refs(time.time() - 30 * 60)
+        except Exception:
+            return
+        for phone, ref in held:
+            if not ref:
+                continue
+            try:
+                async with self._order_lock:
+                    usable, _ = await self.otp.order_active(ref)
+                    if usable:
+                        await self.otp.finish(ref)
+                        self._closed_refs.add(ref)
+                        self.emit("info", f"reconcile: order lama {phone} diselesaikan")
+            except Exception:
+                pass
+            await asyncio.sleep(0.3)
+
+    def start_background(self) -> None:
+        """Start optional refresh / health loops (call once after open)."""
+        if self.s.auto_refresh and (self._refresher is None or self._refresher.done()):
+            self._refresher = asyncio.create_task(self._refresh_loop())
+        if self.s.auto_health and (self._healther is None or self._healther.done()):
+            self._healther = asyncio.create_task(self._health_loop())
+
+    async def _refresh_loop(self) -> None:
+        while not self.stopped:
+            await asyncio.sleep(self.s.refresh_interval)
+            try:
+                await self.refresh_expiring()
+            except Exception:
+                pass
+
+    async def _health_loop(self) -> None:
+        while not self.stopped:
+            await asyncio.sleep(self.s.health_interval)
+            try:
+                await self.check_all()
+            except Exception:
+                pass
+
+    # -- catalog -----------------------------------------------------------
+    async def browse_catalog(
+        self, *, keyword: str | None = None, subcategory_id: int | str | None = None, limit: int = 20, order: str | None = None
+    ) -> tuple[list[Product], int]:
+        """Products + total for the resolved store (resolves location first)."""
+        await self.ensure_location()
+        async with AlloFreshClient(new_identity(), self.s.store_code) as af:
+            await af.handshake()
+            resp = await af.search_products(
+                keyword=keyword, subcategory_id=subcategory_id, limit=limit, order=order
+            )
+        return parse_products(resp), total_count(resp)
+
+    async def address_preview(self, keyword: str | None = None) -> dict | None:
+        """Resolve a keyword to {store, geo} for preview without registering."""
+        if keyword:
+            self.s.address_keyword = keyword
+            self._location_done = False
+        geo = await self.ensure_location(force=True)
+        if not geo:
+            return None
+        return {
+            "store_code": self.s.store_code,
+            "display_name": geo.display_name,
+            "city": geo.city,
+            "district": geo.district,
+            "postcode": geo.postcode,
+            "lat": geo.lat,
+            "lng": geo.lng,
+        }
+
     # -- processing --------------------------------------------------------
     async def _process(self, job: Job) -> None:
         if job.mode == "login":
@@ -312,6 +589,8 @@ class Runner:
             await self._process_register(job)
 
     async def _process_register(self, job: Job) -> None:
+        await self.ensure_location()
+        self._job_name(job)
         attempt = 0
         rate_hits = 0
         while attempt < self.s.max_attempts:
@@ -357,7 +636,9 @@ class Runner:
                     # of paying for a second order.
                     job.step = "ganti identitas"
 
-                token, customer_id, session, auth_id = await self._run_auth(job, order_ref, new_account=True)
+                token, customer_id, session, auth_id, refresh_tok, address = await self._run_auth(
+                    job, order_ref, new_account=True
+                )
 
                 job.customer_id = customer_id
                 await self.store.save_account(
@@ -365,7 +646,12 @@ class Runner:
                         "phone": job.phone,
                         "customer_id": customer_id,
                         "token": token,
+                        "refresh_token": refresh_tok,
+                        "token_expires_at": self._expiry(),
                         "identity": job.identity,
+                        "firstname": job.firstname,
+                        "lastname": job.lastname,
+                        "address": address,
                         "store_code": self.s.store_code,
                         "proxy": job.proxy,
                         "order_ref": order_ref,
@@ -382,6 +668,7 @@ class Runner:
                 job.status = "success"
                 job.step = "sukses"
                 self.total_success += 1
+                self._note_ok()
                 self.emit("success", f"akun {job.phone} siap (id {customer_id})", job)
                 return
 
@@ -394,6 +681,7 @@ class Runner:
                     continue
                 if is_rate_limit(err):
                     rate_hits += 1
+                    self._note_rate()
                     if rate_hits > 5:
                         job.status = "failed"
                         job.step = "gagal"
@@ -461,11 +749,11 @@ class Runner:
 
     async def _run_auth(
         self, job: Job, order_ref: str, *, new_account: bool
-    ) -> tuple[str, int | None, dict | None, str | None]:
+    ) -> tuple[str, int | None, dict | None, str | None, str | None, dict | None]:
         """Run send-code -> OTP -> verify for a rented number.
 
-        Returns (token, customer_id, session, auth_id). Raises AlloFreshError for
-        classification by the caller.
+        Returns (token, customer_id, session, auth_id, refresh_token, address).
+        Raises AlloFreshError for classification by the caller.
         """
         assert job.phone
         excluded: set[str] = set()
@@ -530,6 +818,7 @@ class Runner:
                 if not token:
                     raise AlloFreshError("no_token", 0, "token tidak ada di respons", retryable=True)
                 session = ((payload or {}).get("data") or {}).get("session")
+                refresh_tok = refresh_token_from(payload)
                 auth_id = ident
                 me: dict = {}
                 try:
@@ -537,12 +826,16 @@ class Runner:
                 except Exception:
                     pass
                 customer_id = me.get("id")
-                if me and new_account and flow == "register" and self.s.auto_profile:
-                    try:
-                        await af.save_profile(token, me, self.s.first_name)
-                    except Exception:
-                        pass
-                return token, customer_id, session, auth_id
+                address: dict | None = None
+                if me and new_account and flow == "register":
+                    first, last = self._job_name(job)
+                    if self.s.auto_profile:
+                        try:
+                            await af.save_profile(token, me, first, last)
+                        except Exception:
+                            pass
+                    address = await self._apply_address(af, token, job, me)
+                return token, customer_id, session, auth_id, refresh_tok, address
 
         raise AlloFreshError("otp_exhausted", 0, "percobaan OTP habis", retryable=True)
 
@@ -630,23 +923,27 @@ class Runner:
                     if not token:
                         raise AlloFreshError("no_token", 0, "token tidak ada di respons", retryable=True)
                     session = ((payload or {}).get("data") or {}).get("session")
+                    refresh_tok = refresh_token_from(payload)
                     try:
                         me = await af.me(token)
                         job.customer_id = me.get("id") or job.customer_id
                     except Exception:
                         pass
                     await self.store.update_token(
-                        job.phone, token, session=session, auth_id=ident, customer_id=job.customer_id
+                        job.phone, token, session=session, auth_id=ident, customer_id=job.customer_id,
+                        refresh_token=refresh_tok, expires_at=self._expiry(),
                     )
                     job.status = "success"
                     job.step = "login sukses"
                     self.total_success += 1
+                    self._note_ok()
                     self.emit("success", f"login {job.phone} berhasil", job)
                     return
             except AlloFreshError as err:
                 job.error = err.key
                 if is_rate_limit(err):
                     rate_hits += 1
+                    self._note_rate()
                     if rate_hits > 5:
                         await self.store.set_account_error(job.phone, "rate limit berulang")
                         job.status = "failed"
@@ -827,10 +1124,11 @@ class Runner:
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        if self._janitor:
-            self._janitor.cancel()
-            await asyncio.gather(self._janitor, return_exceptions=True)
-            self._janitor = None
+        for loop_task in (self._janitor, self._refresher, self._healther):
+            if loop_task:
+                loop_task.cancel()
+                await asyncio.gather(loop_task, return_exceptions=True)
+        self._janitor = self._refresher = self._healther = None
         if self._bg:
             await asyncio.gather(*list(self._bg), return_exceptions=True)
         for job in list(self.jobs.values()):
@@ -858,6 +1156,8 @@ class Runner:
             "proxy": self.pool.stats(),
             "paused": self.paused,
             "waiting_code": len(self.waiting_jobs()),
+            "store_code": self.s.store_code,
+            "rate_streak": self._rate_streak,
         }
 
     def recent_jobs(self, limit: int = 200) -> list[Job]:

@@ -1,4 +1,9 @@
-"""Textual TUI for the AlloFresh bot."""
+"""Textual TUI for the AlloFresh bot.
+
+Tabbed layout: Antrean (jobs), Akun (stored accounts + health), Katalog
+(product prices at the resolved store), Log. Actions are on the footer keys
+and in-tab buttons, so nothing is hidden behind a single cryptic letter.
+"""
 from __future__ import annotations
 
 import os
@@ -19,12 +24,15 @@ from textual.widgets import (
     Label,
     RichLog,
     Static,
+    TabbedContent,
+    TabPane,
 )
 
+from .catalog import format_rupiah
 from .claudexis import Claudexis
 from .config import Settings
 from .runner import Job, Runner
-from .store import Store
+from .store import Store, make_cipher
 
 STATUS_TEXT = {
     "queued": "menunggu",
@@ -40,6 +48,7 @@ STATUS_STYLE = {
     "failed": "red",
     "cancelled": "yellow",
 }
+HEALTH_STYLE = {"alive": "green", "dead": "red", "unknown": "yellow"}
 LEVEL_STYLE = {
     "info": "white",
     "warn": "yellow",
@@ -91,11 +100,8 @@ class RegisterModal(BaseModal):
         except ValueError:
             self.notify("angka tidak valid", severity="error")
             return
-        if count < 1:
-            self.notify("jumlah minimal 1", severity="error")
-            return
-        if cap < 1:
-            self.notify("harga maksimum minimal 1", severity="error")
+        if count < 1 or cap < 1:
+            self.notify("jumlah & harga minimal 1", severity="error")
             return
         self.dismiss({"count": count, "cap": cap})
 
@@ -163,8 +169,11 @@ class BotTUI(App):
     CSS = """
     Screen { layout: vertical; }
     #stats { height: 3; padding: 1 1; background: $panel; color: $text; }
-    #jobs { height: 1fr; border: round $primary; }
-    #log { height: 14; border: round $secondary; }
+    TabbedContent { height: 1fr; }
+    DataTable { height: 1fr; }
+    #catbar { height: auto; padding: 0 1; }
+    #catkw { width: 1fr; }
+    #log { height: 1fr; }
     """
 
     BINDINGS: ClassVar[list[Binding]] = [
@@ -174,6 +183,8 @@ class BotTUI(App):
         Binding("p", "pause", "Pause"),
         Binding("s", "stop", "Stop"),
         Binding("e", "export", "Ekspor"),
+        Binding("f", "refresh_tokens", "Refresh"),
+        Binding("h", "health", "Health"),
         Binding("b", "balance", "Saldo"),
         Binding("q", "quit", "Keluar"),
     ]
@@ -187,31 +198,52 @@ class BotTUI(App):
         self.otp: Claudexis | None = None
         self.telegram = None
         self.balance_value = 0
-        self._columns: list = []
+        self._job_cols: list = []
+        self._acct_cols: list = []
+        self._cat_cols: list = []
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield Static("memuat…", id="stats")
-        yield DataTable(id="jobs", zebra_stripes=True, cursor_type="row")
-        yield RichLog(id="log", wrap=True, markup=False, highlight=False, max_lines=2000)
+        with TabbedContent(initial="tab-queue"):
+            with TabPane("Antrean", id="tab-queue"):
+                yield DataTable(id="jobs", zebra_stripes=True, cursor_type="row")
+            with TabPane("Akun", id="tab-accounts"):
+                yield DataTable(id="accounts", zebra_stripes=True, cursor_type="row")
+            with TabPane("Katalog", id="tab-catalog"):
+                with Horizontal(id="catbar"):
+                    yield Input(placeholder="cari produk (kosong = terlaris)", id="catkw")
+                    yield Button("Cari", id="catsearch", variant="primary")
+                yield DataTable(id="catalog", zebra_stripes=True, cursor_type="row")
+            with TabPane("Log", id="tab-log"):
+                yield RichLog(id="log", wrap=True, markup=False, highlight=False, max_lines=2000)
         yield Footer()
 
     async def on_mount(self) -> None:
         self.title = "AlloFresh Bot"
         self.sub_title = self.cfg.store_code
-        self.store = Store(self.cfg.db_path)
+        cipher = make_cipher(self.cfg.encrypt_key) if self.cfg.encrypt_tokens else None
+        self.store = Store(self.cfg.db_path, cipher=cipher)
         await self.store.open()
         self.otp = Claudexis(self.cfg.claudexis_key)
         self.runner = Runner(self.cfg, self.store, self.otp)
         self.runner.on_event(self._on_event)
 
-        table = self.query_one("#jobs", DataTable)
-        self._columns = table.add_columns("#", "Mode", "Nomor", "Langkah", "Status", "Coba", "Biaya", "Proxy", "Error")
+        jobs = self.query_one("#jobs", DataTable)
+        self._job_cols = jobs.add_columns("#", "Mode", "Nomor", "Langkah", "Status", "Coba", "Biaya", "Proxy", "Error")
+        accts = self.query_one("#accounts", DataTable)
+        self._acct_cols = accts.add_columns("Nomor", "ID", "Nama", "Status", "Health", "Dibuat", "Kedaluwarsa")
+        cat = self.query_one("#catalog", DataTable)
+        self._cat_cols = cat.add_columns("Produk", "Harga", "Normal", "Disc", "Stok")
 
-        self.set_interval(0.5, self._refresh)
+        self.set_interval(0.5, self._refresh_jobs)
+        self.set_interval(4.0, self._refresh_accounts)
         self.set_interval(20.0, self._refresh_balance)
         await self._refresh_balance()
-        self._log("info", "siap. r=registrasi l=login c=kode p=pause s=stop e=ekspor")
+        await self._refresh_accounts()
+        # crash recovery + optional background loops
+        self.run_worker(self._startup(), exclusive=False)
+        self._log("info", "r=registrasi l=login c=kode f=refresh h=health p=pause s=stop e=ekspor")
 
         if self.with_telegram and self.cfg.telegram_token:
             from .telegram import TelegramService
@@ -219,6 +251,11 @@ class BotTUI(App):
             self.telegram = TelegramService(self.cfg, self.runner)
             await self.telegram.start()
             self._log("info", "bot Telegram aktif")
+
+    async def _startup(self) -> None:
+        if self.runner:
+            await self.runner.reconcile()
+            self.runner.start_background()
 
     async def on_unmount(self) -> None:
         if self.telegram:
@@ -242,11 +279,10 @@ class BotTUI(App):
             self.notify(text, title="Butuh kode OTP", severity="warning", timeout=8)
 
     async def _refresh_balance(self) -> None:
-        if not self.runner:
-            return
-        self.balance_value = await self.runner.balance()
+        if self.runner:
+            self.balance_value = await self.runner.balance()
 
-    def _refresh(self) -> None:
+    def _refresh_jobs(self) -> None:
         if not self.runner:
             return
         stats = self.runner.stats()
@@ -254,12 +290,15 @@ class BotTUI(App):
         state = "PAUSE" if stats["paused"] else ("JALAN" if self.runner.busy else "SIAP")
         line = Text()
         line.append(f" {state} ", style="bold black on yellow" if stats["paused"] else "bold black on green")
+        line.append(f"  toko {stats['store_code']}", style="bold")
         line.append(f"  saldo Rp{self.balance_value:,}", style="bold")
         line.append(f"  aktif {counts.get('running', 0)}  antre {counts.get('queued', 0)}")
         line.append(f"  sukses {stats['success']}  gagal {stats['failed']}", style="green")
         line.append(f"  biaya Rp{stats['spent']:,}")
         if stats["waiting_code"]:
             line.append(f"  butuh kode {stats['waiting_code']}", style="magenta")
+        if stats.get("rate_streak"):
+            line.append(f"  rate {stats['rate_streak']}", style="red")
         proxy = stats["proxy"]
         if proxy.get("total"):
             line.append(f"  proxy {proxy.get('ready')}/{proxy.get('total')}")
@@ -267,8 +306,7 @@ class BotTUI(App):
 
         table = self.query_one("#jobs", DataTable)
         existing = {str(k.value) for k in table.rows} if table.rows else set()
-        jobs = self.runner.recent_jobs(300)
-        for job in jobs:
+        for job in self.runner.recent_jobs(300):
             key = str(job.id)
             status = Text(STATUS_TEXT.get(job.status, job.status), style=STATUS_STYLE.get(job.status, "white"))
             values = [
@@ -286,10 +324,66 @@ class BotTUI(App):
                 table.add_row(*values, key=key)
             else:
                 for idx, value in enumerate(values):
-                    table.update_cell(key, self._columns[idx], value)
+                    table.update_cell(key, self._job_cols[idx], value)
         if len(table.rows) > 300:
             for key in list(table.rows.keys())[:-300]:
                 table.remove_row(key.value)
+
+    async def _refresh_accounts(self) -> None:
+        if not self.store:
+            return
+        table = self.query_one("#accounts", DataTable)
+        rows = await self.store.all_accounts()
+        table.clear()
+        for r in rows[:300]:
+            health = r.get("health") or "-"
+            created = time.strftime("%m-%d %H:%M", time.localtime(r["created_at"])) if r["created_at"] else "-"
+            exp = r.get("token_expires_at")
+            exp_txt = time.strftime("%m-%d", time.localtime(exp)) if exp else "-"
+            name = " ".join(x for x in (r.get("firstname"), r.get("lastname")) if x) or "-"
+            table.add_row(
+                r["phone"],
+                str(r.get("customer_id") or "-"),
+                name,
+                Text(r["status"], style=STATUS_STYLE.get(r["status"], "white")),
+                Text(health, style=HEALTH_STYLE.get(health, "dim")),
+                created,
+                exp_txt,
+            )
+
+    # -- catalog -----------------------------------------------------------
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "catsearch":
+            self.action_catalog_search()
+
+    def action_catalog_search(self) -> None:
+        if not self.runner:
+            return
+        keyword = self.query_one("#catkw", Input).value.strip() or None
+        self.run_worker(self._do_catalog(keyword), exclusive=True)
+
+    async def _do_catalog(self, keyword: str | None) -> None:
+        table = self.query_one("#catalog", DataTable)
+        table.clear()
+        try:
+            products, total = await self.runner.browse_catalog(keyword=keyword, limit=40)
+        except Exception as exc:
+            self._log("error", f"katalog gagal: {exc}")
+            return
+        self._log("info", f"katalog: {total} produk" + (f" untuk '{keyword}'" if keyword else ""))
+        for p in products:
+            disc = f"-{p.discount_percent}%" if p.has_discount else ""
+            table.add_row(
+                p.name[:44],
+                Text(format_rupiah(p.final_price), style="green" if p.has_discount else "white"),
+                format_rupiah(p.price) if p.has_discount else "",
+                Text(disc, style="red"),
+                str(p.stock),
+            )
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "catkw":
+            self.action_catalog_search()
 
     # -- actions -----------------------------------------------------------
     def action_register(self) -> None:
@@ -321,20 +415,15 @@ class BotTUI(App):
         def done(result: dict | None) -> None:
             if result and self.runner:
                 job = self.runner.supply_code(result["code"], result["job"])
-                if job:
-                    self.notify(f"kode dikirim ke #{job.id}", severity="information")
-                else:
-                    self.notify("job tidak ditemukan", severity="error")
+                self.notify(f"kode dikirim ke #{job.id}" if job else "job tidak ditemukan",
+                            severity="information" if job else "error")
 
         self.push_screen(CodeModal(waiting), done)
 
     def action_pause(self) -> None:
         if not self.runner:
             return
-        if self.runner.paused:
-            self.runner.resume()
-        else:
-            self.runner.pause()
+        self.runner.resume() if self.runner.paused else self.runner.pause()
 
     async def action_stop(self) -> None:
         if self.runner:
@@ -347,6 +436,24 @@ class BotTUI(App):
         count = await self.store.export_csv(path)
         self._log("success", f"{count} akun diekspor ke {path}")
         self.notify(f"{count} akun diekspor", title="Ekspor", severity="information")
+
+    def action_refresh_tokens(self) -> None:
+        if self.runner:
+            self.run_worker(self._refresh_tokens_worker(), exclusive=False)
+
+    async def _refresh_tokens_worker(self) -> None:
+        done = await self.runner.refresh_expiring()
+        self.notify(f"{done} token diperpanjang", title="Refresh")
+        await self._refresh_accounts()
+
+    def action_health(self) -> None:
+        if self.runner:
+            self.run_worker(self._health_worker(), exclusive=False)
+
+    async def _health_worker(self) -> None:
+        out = await self.runner.check_all()
+        self.notify(f"hidup {out['alive']} · mati {out['dead']} · ragu {out['unknown']}", title="Health")
+        await self._refresh_accounts()
 
     async def action_balance(self) -> None:
         await self._refresh_balance()
