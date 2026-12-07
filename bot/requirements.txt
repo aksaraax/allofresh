@@ -1,0 +1,5 @@
+httpx>=0.28
+textual>=8.2
+aiogram>=3.34
+aiosqlite>=0.21
+PyYAML>=6.0

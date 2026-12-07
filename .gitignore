@@ -1,0 +1,25 @@
+# runtime
+bot/.venv/
+bot/data/
+bot/config.yaml
+__pycache__/
+*.pyc
+.venv/
+
+# captures / artifacts
+*.apks
+capture/api.flows
+capture/allofresh.flows
+capture/tls.flows
+capture/__pycache__/
+
+# accounts contain live tokens
+accounts/
+
+# captured traffic holds live JWTs / phone numbers
+capture/*.json
+capture/*.flows*
+capture/frida_spawn.*
+
+# APK + extracted native libs (large binaries)
+unpacked/

@@ -1,0 +1,15 @@
+line-length = 150
+
+[lint]
+select = ["E", "F", "W", "B", "UP", "S", "SIM", "RUF", "ASYNC"]
+ignore = [
+    "BLE001",   # broad catches are intentional at the job boundary
+    "S101",     # asserts for internal invariants
+    "S110",     # best-effort cleanup
+    "SIM105",   # try/except/pass reads better next to comments
+    "ASYNC109", # provider timeout parameters
+    "ASYNC110", # simple polling loops
+    "ASYNC230", # small CSV/DB file writes
+    "ASYNC240", # Path ops on tiny legacy imports
+    "RUF012",   # Textual BINDINGS / test class attrs
+]

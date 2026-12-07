@@ -1,0 +1,33 @@
+# AlloFresh bot configuration
+# Salin dari config.example.yaml lalu isi claudexis_key.
+claudexis_key: "GANTI_API_KEY"
+telegram_token: ""
+telegram_admins: []
+
+store_code: "83504"
+otp_sender: sms
+
+concurrency: 3
+max_attempts: 3
+send_gap: 2.5
+rate_cooldown: 80
+manual_code_timeout: 300
+
+service_id: 103
+country_id: 91
+price_cap: 1500
+otp_timeout: 180
+otp_interval: 2.5
+min_balance: 500
+
+proxy_mode: direct
+proxies: []
+proxy_fail_cooldown: 120
+
+auto_profile: true
+first_name: Aksara
+finish_orders: false
+order_hold_seconds: 300
+
+db_path: data/bot.sqlite3
+export_dir: data/exports
